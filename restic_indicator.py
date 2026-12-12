@@ -117,11 +117,19 @@ BACKOFF_BASE_SECONDS = 60
 BACKOFF_CAP_SECONDS = 6 * 3600
 BACKOFF_CANCEL_SECONDS = 15 * 60
 
+#: Max rate at which a running operation may redraw the tray icon/message.
+#: Both sources feed it: backup's JSON status records (restic emits ~10/s) and
+#: check's counter lines (restic_runner asks for one per second via
+#: RESTIC_PROGRESS_FPS). The icon only carries a progress arc while RUNNING
+#: or CHECKING.
+PROGRESS_REFRESH_SECONDS = 1.0
+
 
 def _render_icon(state: BackupState, name: str, progress: float = -1.0) -> None:
     """Draw the tray icon.
 
-    progress: 0.0–1.0 to show a progress arc when RUNNING; -1 means no arc.
+    progress: 0.0–1.0 to show a progress arc when RUNNING or CHECKING;
+    -1 means no arc.
     """
     s = ICON_SIZE
     surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, s, s)
@@ -131,7 +139,7 @@ def _render_icon(state: BackupState, name: str, progress: float = -1.0) -> None:
 
     cr, cg, cb = _STATE_COLORS[state]
 
-    if state == BackupState.RUNNING and 0.0 <= progress <= 1.0:
+    if state in (BackupState.RUNNING, BackupState.CHECKING) and 0.0 <= progress <= 1.0:
         # Dark background circle
         ctx.arc(cx, cy, r, 0, 2 * math.pi)
         ctx.set_source_rgba(0.15, 0.15, 0.15, 1.0)
@@ -808,14 +816,14 @@ class ResticIndicator:
         self._update_status_item()
 
     def _on_progress(self, pct: float, done: int, total: int) -> None:
-        """Called from backup thread with JSON progress data — throttled to ~1 Hz."""
+        """Called from backup thread with JSON progress data — throttled to PROGRESS_REFRESH_SECONDS."""
         if self._stop_requested.is_set():
             return
         self._current_backup_done = float(done)
         self._current_backup_total = float(total)
 
         now = time.monotonic()
-        if now - self._last_progress_ts < 1.0:
+        if now - self._last_progress_ts < PROGRESS_REFRESH_SECONDS:
             return
         self._last_progress_ts = now
 
@@ -825,6 +833,26 @@ class ResticIndicator:
             total_estimate=self._run_total_size_estimate,
         )
         GLib.idle_add(self._set_state, BackupState.RUNNING, msg, total_pct)
+
+    def _on_check_progress(self, pct: float, done: int, total: int, phase: str) -> None:
+        """Called from the check thread with restic counter lines — throttled
+        to the same rate as backup progress (PROGRESS_REFRESH_SECONDS).
+
+        restic has no single percentage for a whole check: each phase
+        (snapshots / packs) counts its own items, so the arc tracks the
+        current phase and the message names it."""
+        if self._stop_requested.is_set():
+            return
+        now = time.monotonic()
+        if now - self._last_progress_ts < PROGRESS_REFRESH_SECONDS:
+            return
+        self._last_progress_ts = now
+
+        if total > 0:
+            msg = f"Checking repo… {phase} {done}/{total} ({pct * 100:.0f}%)"
+        else:
+            msg = f"Checking repo… {phase} {done}"
+        GLib.idle_add(self._set_state, BackupState.CHECKING, msg, pct)
 
     # --- log ---
 
@@ -1271,6 +1299,7 @@ class ResticIndicator:
         inhibit_fd = _inhibit_sleep() if cfg.inhibit_sleep else None
         try:
             GLib.idle_add(self._set_state, BackupState.CHECKING, "Checking repo…")
+            self._last_progress_ts = 0.0   # first progress event shows immediately
             if (cfg.check_read_data_subset
                     and cfg.check_subset_current > cfg.check_subset_total):
                 cfg = dataclasses.replace(cfg, check_subset_current=1)
@@ -1282,7 +1311,9 @@ class ResticIndicator:
                 n, t = cfg.check_subset_current, cfg.check_subset_total
                 subset_info = f" (subset {n}/{t})"
             self._log(f"=== restic check started{subset_info} ===")
-            rc, _out = runner.run_check(cfg, on_output=self._log, on_proc=self._set_current_proc)
+            rc, _out = runner.run_check(cfg, on_output=self._log,
+                                        on_progress=self._on_check_progress,
+                                        on_proc=self._set_current_proc)
             ts = datetime.now().strftime("%Y-%m-%d %H:%M")
             now = time.time()
             if self._stop_requested.is_set():
@@ -1330,8 +1361,11 @@ class ResticIndicator:
         inhibit_fd = _inhibit_sleep() if cfg.inhibit_sleep else None
         try:
             GLib.idle_add(self._set_state, BackupState.CHECKING, "Checking repo (all data)…")
+            self._last_progress_ts = 0.0   # first progress event shows immediately
             self._log("=== restic check --read-data started ===")
-            rc, _out = runner.run_check_full(cfg, on_output=self._log, on_proc=self._set_current_proc)
+            rc, _out = runner.run_check_full(cfg, on_output=self._log,
+                                             on_progress=self._on_check_progress,
+                                             on_proc=self._set_current_proc)
             ts = datetime.now().strftime("%Y-%m-%d %H:%M")
             now = time.time()
             if self._stop_requested.is_set():

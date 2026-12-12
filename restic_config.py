@@ -149,6 +149,7 @@ class Config:
     check_read_data_subset: bool = True
     check_subset_total: int = 100       # verify 1/N of data per check
     check_subset_current: int = 1       # which subset to check next (1-based, persisted)
+    check_with_cache: bool = True       # --with-cache on check: reuse the persistent metadata cache (snapshots, index files, tree packs) that backups already fill, instead of re-downloading it fresh into a throwaway temporary cache every run. Data packs are never cache-stored in modern restic, so --read-data-subset still reads fresh bytes from the repository, and everything loaded from cache is still hash-verified against its ID.
     last_backup_ts: float = 0.0   # unix timestamp of last backup run that reached the repository, 0 = never (what the schedule waits on)
     last_backup_ok: bool = True   # complete success only — a partial run is not OK
     last_backup_partial: bool = False  # last run completed but skipped unreadable files (restic rc=3)

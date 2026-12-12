@@ -734,7 +734,17 @@ class SettingsDialog(Gtk.Dialog):
 
         self._chk_subset = Gtk.CheckButton(label="Read data subset during check")
         self._chk_subset.set_active(cfg.check_read_data_subset)
-        g.attach(self._chk_subset, 1, 9, 2, 1)
+        g.attach(self._chk_subset, 1, 9, 1, 1)
+
+        self._chk_check_cache = Gtk.CheckButton(label="Reuse cache for check")
+        self._chk_check_cache.set_active(getattr(cfg, "check_with_cache", True))
+        self._chk_check_cache.set_tooltip_text(
+            "On (default): restic check reuses the metadata cache (snapshots, index "
+            "files, tree packs) that backups already download, instead of fetching "
+            "it all again over the network and throwing it away — much faster over "
+            "SFTP. Data sampled by the read-data subset is always read fresh from "
+            "the repository, and cached data is always re-verified against its hash.")
+        g.attach(self._chk_check_cache, 2, 9, 1, 1)
 
         self._lbl_subset = Gtk.Label(label="Subsets total:", xalign=1.0)
         g.attach(self._lbl_subset, 0, 10, 1, 1)
@@ -935,6 +945,7 @@ class SettingsDialog(Gtk.Dialog):
             check_hour=int(self._spin_hour.get_value()),
             check_read_data_subset=self._chk_subset.get_active(),
             check_subset_total=int(self._spin_subset.get_value()),
+            check_with_cache=self._chk_check_cache.get_active(),
             retention_enabled=self._chk_retention.get_active(),
             retention_years=int(self._retention_spins["retention_years"].get_value()),
             retention_months=int(self._retention_spins["retention_months"].get_value()),

@@ -513,6 +513,7 @@ def _base_cmd(cfg: Config) -> list[str]:
 
 OutputCallback = Optional[Callable[[str], None]]
 ProgressCallback = Optional[Callable[[float, int, int], None]]
+CheckProgressCallback = Optional[Callable[[float, int, int, str], None]]
 ProcCallback = Optional[Callable[["subprocess.Popen[str]"], None]]
 
 
@@ -775,17 +776,103 @@ def fmt_bytes(n: float) -> str:
 
 
 
-def run_check(cfg: Config, on_output: OutputCallback = None, on_proc: ProcCallback = None) -> tuple[int, str]:
+# Check progress (the check counterpart of backup's --json status stream —
+# restic has no JSON progress for check: cmd_check.go swaps in a printer whose
+# counters are no-ops under --json). In text mode restic's counters print one
+# status line per update to stdout even on a pipe, but ONLY when
+# RESTIC_PROGRESS_FPS requests them (internal/ui/progress/terminal.go
+# CalculateProgressInterval: unset + non-terminal output = final line of each
+# phase only). Lines look like
+#     [0:12] 45.00%  12 / 27 snapshots     (bar with a known total)
+#     [0:00]          3 snapshots          (total not yet known)
+# and come from the "snapshots" bar (check snapshots, trees and blobs) and the
+# "packs" bar (--read-data / --read-data-subset). restic suppresses consecutive
+# identical status lines on a pipe, and always prints each phase's final line.
+CHECK_PROGRESS_FPS = "1"
+
+CHECK_PROGRESS_RE = re.compile(
+    r"^\[\d+:\d+\]\s+"
+    r"(?:(\d+(?:\.\d+)?)%\s+(\d+)\s*/\s*(\d+)|(\d+))"
+    r"\s+(.+?)\s*$"
+)
+
+
+def parse_check_progress(line: str) -> tuple[float, int, int, str] | None:
+    """Parse one restic check counter line into (fraction_done, done, total, phase).
+
+    total is 0 (and fraction 0.0) when restic has not announced the phase total
+    yet. Every other restic output line returns None."""
+    m = CHECK_PROGRESS_RE.match(line)
+    if not m:
+        return None
+    phase = m.group(5)
+    if m.group(1) is not None:
+        done, total = int(m.group(2)), int(m.group(3))
+        return (done / total if total else 0.0), done, total, phase
+    return 0.0, int(m.group(4)), 0, phase
+
+
+def _run_check(
+    args: list[str],
+    cfg: Config,
+    on_output: OutputCallback = None,
+    on_progress: CheckProgressCallback = None,
+    on_proc: ProcCallback = None,
+) -> tuple[int, str]:
+    """Run restic check with live progress and optional cache reuse.
+
+    Progress lines are consumed by on_progress and — exactly like backup's
+    JSON status records — never retained and never written to the diagnostic
+    log (issue #14: a long check emits one per second for hours). All other
+    output (restic's phase lines, error reports) is retained and streamed to
+    the caller as before.
+    """
     ensure_ssh_config(cfg)
+    if cfg.check_with_cache:
+        args = [*args, "--with-cache"]
+    env = {**os.environ, "RESTIC_PROGRESS_FPS": CHECK_PROGRESS_FPS}
+    proc = subprocess.Popen(
+        _base_cmd(cfg) + args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    if on_proc:
+        on_proc(proc)
+    retained = _LineTail(MAX_QUERY_OUTPUT_CHARS, MAX_QUERY_LINE_CHARS)
+    assert proc.stdout is not None
+    for raw in proc.stdout:
+        raw = raw.rstrip()
+        prog = parse_check_progress(raw)
+        if prog is not None:
+            if on_progress:
+                on_progress(*prog)
+            continue
+        note = retained.append(raw)
+        if on_output:
+            on_output(raw)
+            if note:
+                on_output(note)
+    proc.stdout.close()              # the child is done writing: release the pipe
+    proc.wait()
+    return proc.returncode, retained.text()
+
+
+def run_check(cfg: Config, on_output: OutputCallback = None,
+              on_progress: CheckProgressCallback = None,
+              on_proc: ProcCallback = None) -> tuple[int, str]:
     args = ["check"]
     if cfg.check_read_data_subset:
         args.append(f"--read-data-subset={cfg.check_subset_current}/{cfg.check_subset_total}")
-    return run_restic(args, cfg, on_output, on_proc)
+    return _run_check(args, cfg, on_output, on_progress, on_proc)
 
 
-def run_check_full(cfg: Config, on_output: OutputCallback = None, on_proc: ProcCallback = None) -> tuple[int, str]:
-    ensure_ssh_config(cfg)
-    return run_restic(["check", "--read-data"], cfg, on_output, on_proc)
+def run_check_full(cfg: Config, on_output: OutputCallback = None,
+                   on_progress: CheckProgressCallback = None,
+                   on_proc: ProcCallback = None) -> tuple[int, str]:
+    return _run_check(["check", "--read-data"], cfg, on_output, on_progress, on_proc)
 
 
 def run_unlock(cfg: Config, on_output: OutputCallback = None, on_proc: ProcCallback = None) -> tuple[int, str]:
